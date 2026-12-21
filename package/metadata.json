@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "",
+                "Name": "safteinzz"
+            }
+        ],
+        "Category": "Multimedia",
+        "Description": "Volume of every output, input and app, silent apps included, with presets",
+        "EnabledByDefault": true,
+        "Icon": "audio-volume-high",
+        "Id": "com.github.safteinzz.soundmeister",
+        "License": "AGPL-3.0-only",
+        "Name": "soundmeister",
+        "Version": "0.1.0",
+        "Website": "https://github.com/safteinzz/soundmeister-plasma"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Hardware"
+}

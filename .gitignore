@@ -1,0 +1,11 @@
+# Tool-specific agent pointers (thin @AGENTS.md imports, never committed)
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+.cursor/
+.aider*
+.windsurfrules
+
+# Private reference material, never committed
+/.nocommit
+CANON.md

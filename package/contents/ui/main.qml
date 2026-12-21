@@ -1,0 +1,1048 @@
+// The mixer in the panel: the `soundmeister` command does all the work, and
+// this shows what `list --json` prints and runs a command for each change.
+
+import QtQuick
+import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
+import org.kde.plasma.components as PlasmaComponents3
+import org.kde.plasma.core as PlasmaCore
+import org.kde.plasma.extras as PlasmaExtras
+import org.kde.plasma.plasma5support as P5Support
+import org.kde.plasma.plasmoid
+
+PlasmoidItem {
+    id: root
+
+    readonly property bool inPanel: [
+        PlasmaCore.Types.TopEdge,
+        PlasmaCore.Types.RightEdge,
+        PlasmaCore.Types.BottomEdge,
+        PlasmaCore.Types.LeftEdge,
+    ].includes(Plasmoid.location)
+
+    // The default output, which the icon, the tooltip and the wheel go by.
+    property string outKey: ""
+    property string outLabel: ""
+    property int outVolume: -1
+    property bool outMuted: false
+
+    property var presets: []
+    // What `preset --json` last printed, kept to tell when the presets changed.
+    property string presetsPrinted: ""
+    // Whether the form that saves a preset is open, and the name of the
+    // preset it changes, empty for a new one.
+    property bool editing: false
+    property string formOriginal: ""
+
+    // Tells the form what to show: `preset`, or null for a new one.
+    signal formRequested(var preset)
+
+    function openForm(preset) {
+        root.formOriginal = preset === null ? "" : preset.name;
+        root.editing = true;
+        root.formRequested(preset);
+    }
+
+    // Whether the device with this `key` is in `model` and connected.
+    function connected(model, key) {
+        for (let i = 0; i < model.count; i++) {
+            const row = model.get(i);
+            if (row.key === key)
+                return row.connected;
+        }
+        return false;
+    }
+
+    // What `preset` switches, on one line.
+    function describe(preset) {
+        const named = (device, model, prefix) => {
+            return root.connected(model, prefix + device.name) ? device.label : i18n("%1 (not connected)", device.label);
+        };
+        const parts = [];
+        if (preset.output !== null)
+            parts.push(named(preset.output, outputs, "out:"));
+        if (preset.input !== null)
+            parts.push(named(preset.input, inputs, "in:"));
+        return parts.join(" · ");
+    }
+    // The program to run: the setting, or `soundmeister` when it is left empty.
+    readonly property string command: Plasmoid.configuration.command.trim() || "soundmeister"
+    // Whether the program was not found when it was last run, and what installs
+    // it under its own name, which is not the name to run when the setting was changed.
+    property bool missing: false
+    readonly property string install: "cargo install soundmeister"
+    readonly property bool renamed: root.command !== "soundmeister"
+    // The highest level the command takes.
+    readonly property int highest: 150
+    // Where an output's slider and the wheel stop: at 100 unless KDE's setting lets them past it.
+    readonly property int outputCeiling: above100.item !== null && above100.item.raiseMaximumVolume ? root.highest : 100
+    // What the command said when a change last failed, when it last could not
+    // list, and when it last could not list the presets.
+    property string failure: ""
+    property string unreachable: ""
+    property string presetsFailure: ""
+    // The levels set here that the command is still storing, by slot: a row, or
+    // one channel of it. Until it is done, `list` still prints the old level.
+    property var pending: ({})
+    // The rows a `set` is running for, and what each sets once that ends, a
+    // slot at a time. Two `set`s for one row race, and the one started first can
+    // land last, or put back the channel the other one moved.
+    property var sending: ({})
+    property var queued: ({})
+    // The level each device was at when `rebalance` was last run for it. One
+    // that is still levelled at that level cannot hold a balance, and is left alone.
+    property var rebalanced: ({})
+    // When the listing that is running started, in milliseconds, 0 for none,
+    // and whether another was asked for meanwhile. The same for the presets.
+    property double listing: 0
+    property bool listAgain: false
+    property double presetsListing: 0
+    property bool presetsAgain: false
+    // When a wait last returned, in milliseconds.
+    property double heard: 0
+
+    function icon(volume, muted) {
+        if (muted || volume <= 0)
+            return "audio-volume-muted";
+        if (volume <= 33)
+            return "audio-volume-low";
+        if (volume <= 66)
+            return "audio-volume-medium";
+        return "audio-volume-high";
+    }
+
+    function quoted(word) {
+        return "'" + String(word).replace(/'/g, "'\\''") + "'";
+    }
+
+    // Runs the command with `words` as its arguments, then calls `done` with
+    // the exit code, what it printed and what it complained about.
+    function invoke(words, done) {
+        runner.run(root.command + " " + words.map(root.quoted).join(" "), done);
+    }
+
+    // What the command complained about, without the `error: ` it opens with:
+    // the red text already says that.
+    function complaintOf(text) {
+        return text.trim().replace(/^error: /, "");
+    }
+
+    // Runs a command that changes something, calls `done` with its exit code, then lists again.
+    function act(words, done) {
+        root.invoke(words, (code, printed, complaint) => {
+            root.failure = code === 0 ? "" : root.complaintOf(complaint);
+            if (done)
+                done(code);
+            root.refresh();
+        });
+    }
+
+    // What a slider sets: the row called `key`, or its channel number `channel` when that is not -1.
+    function slot(key, channel) {
+        return channel < 0 ? key : JSON.stringify([key, channel]);
+    }
+
+    // Sets the level of a row, or of one of its `count` channels.
+    function setVolume(key, percent, channel = -1, count = 0) {
+        const want = {
+            "slot": root.slot(key, channel),
+            "channel": channel,
+            "count": count,
+            "level": Math.min(percent, root.highest)
+        };
+        root.pending[want.slot] = want.level;
+        root.place(key, want.level, channel);
+        if (key in root.sending)
+            root.queued[key] = (root.queued[key] || []).filter(other => other.slot !== want.slot).concat([want]);
+        else
+            root.send(key, want);
+    }
+
+    // Sets what `want` says on one row, then what was asked for that row meanwhile, if anything.
+    function send(key, want) {
+        root.sending[key] = true;
+        let volume = String(want.level);
+        if (want.channel >= 0) {
+            // A volume for each channel, where `+0` leaves one as it is.
+            const each = [];
+            for (let i = 0; i < want.count; i++)
+                each.push(i === want.channel ? volume : "+0");
+            volume = each.join(",");
+        }
+        root.act(["set", key, volume], () => {
+            const waiting = root.queued[key] || [];
+            if (!waiting.some(other => other.slot === want.slot))
+                delete root.pending[want.slot];
+            if (waiting.length > 0) {
+                const next = waiting.shift();
+                if (waiting.length === 0)
+                    delete root.queued[key];
+                root.send(key, next);
+                return;
+            }
+            delete root.sending[key];
+        });
+    }
+
+    // Shows `percent` on the row called `key`, or on one channel of it, before the command has answered.
+    function place(key, percent, channel = -1) {
+        if (channel < 0 && key === root.outKey)
+            root.outVolume = percent;
+        for (const model of [outputs, inputs, apps, silent]) {
+            for (let i = 0; i < model.count; i++) {
+                const row = model.get(i);
+                if (row.key !== key)
+                    continue;
+                if (channel < 0) {
+                    model.setProperty(i, "volume", percent);
+                } else {
+                    const levels = row.channelLevels.split(",");
+                    levels[channel] = String(percent);
+                    model.setProperty(i, "channelLevels", levels.join(","));
+                }
+            }
+        }
+    }
+
+    // One step of the wheel on the default output, up for 1 and down for -1.
+    function step(direction) {
+        if (root.outKey === "" || root.outVolume < 0)
+            return;
+        // The wheel stops where the slider ends, and leaves alone a level another mixer put above that.
+        const ceiling = Math.max(root.outputCeiling, root.outVolume);
+        const next = Math.max(0, Math.min(ceiling, root.outVolume + direction * Plasmoid.configuration.step));
+        if (next !== root.outVolume)
+            root.setVolume(root.outKey, next);
+    }
+
+    function toggleOutMute() {
+        if (root.outKey !== "")
+            root.act([root.outMuted ? "unmute" : "mute", root.outKey]);
+    }
+
+    // The level to show for a slot: the one set here while the command stores it, else the one listed.
+    function level(slot, volume) {
+        return slot in root.pending ? root.pending[slot] : volume;
+    }
+
+    // A ListModel role holds one type, so a missing level is -1 and a missing
+    // output is empty, and the channels are two strings: a list in a role is a
+    // model of its own, rebuilt with its sliders at every change.
+    function deviceRow(device, prefix) {
+        const key = prefix + device.name;
+        // A command from before channels were listed prints none.
+        const channels = device.channels || [];
+        return {
+            "key": key,
+            "title": device.label,
+            "volume": device.volume === null ? -1 : root.level(key, device.volume),
+            "muted": device.muted,
+            "isDefault": device.default,
+            "connected": device.connected,
+            "state": device.connected ? "" : (device.chosen ? "waiting" : "away"),
+            "choice": device.connected ? device.label : i18n("%1 (not connected)", device.label),
+            "where": "",
+            "channelNames": JSON.stringify(channels.map(channel => channel.name)),
+            "channelLevels": channels.map((channel, i) => root.level(root.slot(key, i), channel.volume)).join(",")
+        };
+    }
+
+    // Runs `rebalance` when `mixer` has a device another program levelled,
+    // once for each level the device is found levelled at.
+    function keepBalance(mixer) {
+        let due = false;
+        for (const [prefix, devices] of [["out:", mixer.outputs], ["in:", mixer.inputs]]) {
+            for (const device of devices) {
+                const key = prefix + device.name;
+                if (!device.levelled) {
+                    delete root.rebalanced[key];
+                } else if (root.rebalanced[key] !== device.volume) {
+                    root.rebalanced[key] = device.volume;
+                    due = true;
+                }
+            }
+        }
+        if (due)
+            root.act(["rebalance"]);
+    }
+
+    // The key of the device in `model` a new preset starts on: the one
+    // chosen, which may be waiting to connect, else the one in use.
+    function startKey(model) {
+        let inUse = "";
+        for (let i = 0; i < model.count; i++) {
+            const row = model.get(i);
+            if (row.state === "waiting")
+                return row.key;
+            if (row.isDefault)
+                inUse = row.key;
+        }
+        return inUse;
+    }
+
+    function appRow(app) {
+        const key = "app:" + app.id;
+        return {
+            "key": key,
+            "title": app.name,
+            "volume": root.level(key, app.volume === null ? 100 : app.volume),
+            "muted": app.muted,
+            "isDefault": false,
+            "connected": true,
+            "state": app.state,
+            "where": app.output === null ? "" : app.output
+        };
+    }
+
+    // Makes `model` hold `rows` in their order, changing rows in place so a
+    // slider under the pointer is not rebuilt.
+    function sync(model, rows) {
+        for (let i = model.count - 1; i >= 0; i--) {
+            const key = model.get(i).key;
+            if (!rows.some(row => row.key === key))
+                model.remove(i);
+        }
+        rows.forEach((row, i) => {
+            let at = -1;
+            for (let j = i; j < model.count; j++) {
+                if (model.get(j).key === row.key) {
+                    at = j;
+                    break;
+                }
+            }
+            if (at === -1) {
+                model.insert(i, row);
+            } else {
+                if (at !== i)
+                    model.move(at, i, 1);
+                model.set(i, row);
+            }
+        });
+    }
+
+    // Waits for the command to say something changed, then lists again, over
+    // and over. A wait also ends after a minute, since not every change is
+    // heard of.
+    function watch() {
+        root.invoke(["wait", "-t", "60"], code => {
+            root.heard = Date.now();
+            if (code !== 0) {
+                retry.start();
+                return;
+            }
+            // The next wait starts before the listing, so no change falls between the two.
+            root.watch();
+            soon.restart();
+        });
+    }
+
+    // How long a listing may run before it counts as lost, in milliseconds.
+    readonly property int listingLost: 10000
+
+    // Lists the mixer, and the presets while the widget is open. One listing
+    // runs at a time: asked for while one runs, it runs once more when that
+    // one ends, so what is shown is never older than the asking.
+    function refresh() {
+        if (root.expanded)
+            root.refreshPresets();
+        if (Date.now() - root.listing < root.listingLost) {
+            root.listAgain = true;
+            return;
+        }
+        root.listing = Date.now();
+        root.invoke(["list", "--json"], (code, printed, complaint) => {
+            root.listing = 0;
+            root.show(code, printed, complaint);
+            if (root.listAgain) {
+                root.listAgain = false;
+                root.refresh();
+            }
+        });
+    }
+
+    function refreshPresets() {
+        if (Date.now() - root.presetsListing < root.listingLost) {
+            root.presetsAgain = true;
+            return;
+        }
+        root.presetsListing = Date.now();
+        root.invoke(["preset", "--json"], (code, printed, complaint) => {
+            root.presetsListing = 0;
+            root.presetsFailure = code === 0 ? "" : root.complaintOf(complaint);
+            if (code === 0 && printed !== root.presetsPrinted) {
+                try {
+                    root.presets = JSON.parse(printed);
+                    root.presetsPrinted = printed;
+                } catch (e) {
+                    root.presetsFailure = i18n("`%1` printed something this cannot read", root.command);
+                }
+            }
+            if (root.presetsAgain) {
+                root.presetsAgain = false;
+                root.refreshPresets();
+            }
+        });
+    }
+
+    // Puts what `list --json` printed on the rows.
+    function show(code, printed, complaint) {
+        // What a shell answers for a program it cannot find.
+        root.missing = code === 127;
+        if (code !== 0) {
+            root.unreachable = root.complaintOf(complaint) || i18n("`%1` did not run", root.command);
+            return;
+        }
+        let mixer;
+        try {
+            mixer = JSON.parse(printed);
+        } catch (e) {
+            root.unreachable = i18n("`%1` printed something this cannot read", root.command);
+            return;
+        }
+        root.unreachable = "";
+        root.sync(outputs, mixer.outputs.map(device => root.deviceRow(device, "out:")));
+        root.sync(inputs, mixer.inputs.map(device => root.deviceRow(device, "in:")));
+        const rows = mixer.apps.map(root.appRow);
+        root.sync(apps, rows.filter(row => row.state !== "silent"));
+        root.sync(silent, rows.filter(row => row.state === "silent"));
+
+        const output = mixer.outputs.find(device => device.default);
+        root.outKey = output ? "out:" + output.name : "";
+        root.outLabel = output ? output.label : "";
+        root.outVolume = output ? root.level(root.outKey, output.volume) : -1;
+        root.outMuted = output ? output.muted : false;
+        root.keepBalance(mixer);
+    }
+
+    Plasmoid.icon: root.icon(root.outVolume, root.outMuted) + (root.inPanel ? "-symbolic" : "")
+    Plasmoid.status: PlasmaCore.Types.ActiveStatus
+    toolTipMainText: root.missing ? i18n("%1 is not installed", root.command) : root.outLabel === "" ? i18n("No output") : root.outLabel
+    toolTipSubText: {
+        if (root.outVolume < 0)
+            return "";
+        return root.outMuted ? i18n("Muted, at %1%", root.outVolume) : i18n("%1%", root.outVolume);
+    }
+
+    onExpandedChanged: {
+        if (root.expanded) {
+            root.refresh();
+        } else {
+            root.failure = "";
+            root.editing = false;
+        }
+    }
+
+    ListModel {
+        id: outputs
+    }
+
+    ListModel {
+        id: inputs
+    }
+
+    ListModel {
+        id: apps
+    }
+
+    ListModel {
+        id: silent
+    }
+
+    // KDE's setting for levels above 100, with no item when its module does not load.
+    Loader {
+        id: above100
+
+        source: "Above100.qml"
+    }
+
+    // Runs command lines. The engine keys a command by its text and takes a
+    // second one with the same text for the first, so each line is made
+    // unlike any other by the name `sh` runs it under. The program is looked
+    // for where `cargo install` puts it too: a login from before cargo was
+    // installed left that folder out of the panel's `PATH`.
+    P5Support.DataSource {
+        id: runner
+
+        property var callbacks: ({})
+        property int runs: 0
+
+        function run(command, callback) {
+            const line = "sh -c 'PATH=\"$PATH:$HOME/.cargo/bin\"; exec \"$@\"' run" + (++runs) + " " + command;
+            callbacks[line] = callback;
+            connectSource(line);
+        }
+
+        engine: "executable"
+        connectedSources: []
+        onNewData: (source, data) => {
+            disconnectSource(source);
+            const callback = callbacks[source];
+            delete callbacks[source];
+            if (callback)
+                callback(data["exit code"], data["stdout"], data["stderr"]);
+        }
+    }
+
+    // Lists a moment after a wait returns, by when the next wait is listening.
+    Timer {
+        id: soon
+
+        interval: 60
+        onTriggered: root.refresh()
+    }
+
+    // With no sound server to wait on, looks again after a while.
+    Timer {
+        id: retry
+
+        interval: 3000
+        onTriggered: {
+            root.refresh();
+            root.watch();
+        }
+    }
+
+    // Should a wait never return, this starts the next one.
+    Timer {
+        interval: 120000
+        running: true
+        repeat: true
+        onTriggered: {
+            if (Date.now() - root.heard > 100000)
+                root.watch();
+        }
+    }
+
+    Component.onCompleted: {
+        root.refresh();
+        root.watch();
+    }
+
+    // A dropdown of the devices in `model`, connected or not.
+    component DevicePicker: PlasmaComponents3.ComboBox {
+        id: picker
+
+        // The key of the device picked, kept so the pick holds when the list changes under it.
+        property string picked: ""
+
+        function rowOf(key) {
+            for (let i = 0; i < picker.model.count; i++) {
+                if (picker.model.get(i).key === key)
+                    return i;
+            }
+            return -1;
+        }
+
+        function pick(key) {
+            picker.picked = key;
+            picker.currentIndex = picker.rowOf(key);
+        }
+
+        textRole: "choice"
+        valueRole: "key"
+        onActivated: picker.picked = picker.currentValue
+
+        // A device that connects or goes moves rows, with or without changing how many there are.
+        Connections {
+            function onCountChanged() {
+                picker.currentIndex = picker.rowOf(picker.picked);
+            }
+
+            function onRowsMoved() {
+                picker.currentIndex = picker.rowOf(picker.picked);
+            }
+
+            target: picker.model
+        }
+    }
+
+    // An output or input: its row, then a slider for each channel while they are shown.
+    component DeviceRow: ColumnLayout {
+        id: device
+
+        property string key
+        property string title
+        // `waiting` or `away` for a device that is not connected.
+        property string status
+        property int volume: -1
+        property bool muted: false
+        property bool isDefault: false
+        property bool connected: true
+        property int ceiling: 100
+        property string iconBase: "audio-volume"
+        // The channels as `deviceRow` wrote them: their names, and their levels.
+        property string channelNames: "[]"
+        property string channelLevels: ""
+        readonly property var names: JSON.parse(device.channelNames)
+        readonly property var levels: device.channelLevels === "" ? [] : device.channelLevels.split(",").map(Number)
+        readonly property bool uneven: device.levels.some(level => level !== device.levels[0])
+        property bool channelsShown: false
+
+        spacing: 0
+
+        LevelRow {
+            Layout.fillWidth: true
+            title: device.title
+            // With its channels folded away, a device that is off balance says so here.
+            note: device.status !== "" || device.channelsShown || !device.uneven ? device.status : device.levels.map(level => level + "%").join(" · ")
+            volume: device.volume
+            muted: device.muted
+            selectable: true
+            selected: device.isDefault
+            present: device.connected
+            ceiling: device.ceiling
+            iconBase: device.iconBase
+            expandable: device.names.length > 1
+            expanded: device.channelsShown
+            onExpandToggled: device.channelsShown = !device.channelsShown
+            onMoved: percent => root.setVolume(device.key, percent)
+            onPicked: root.act(["default", device.key])
+            onMuteToggled: root.act([device.muted ? "unmute" : "mute", device.key])
+        }
+
+        Repeater {
+            model: device.channelsShown ? device.names : []
+
+            LevelRow {
+                required property string modelData
+                required property int index
+
+                Layout.fillWidth: true
+                Layout.leftMargin: Kirigami.Units.largeSpacing
+                compact: true
+                title: modelData
+                volume: index < device.levels.length ? device.levels[index] : -1
+                muted: device.muted
+                ceiling: device.ceiling
+                onMoved: percent => root.setVolume(device.key, percent, index, device.names.length)
+            }
+        }
+    }
+
+    component Section: Kirigami.Heading {
+        Layout.fillWidth: true
+        Layout.topMargin: Kirigami.Units.smallSpacing
+        level: 5
+        opacity: 0.7
+    }
+
+    compactRepresentation: MouseArea {
+        // How far the wheel turned since the last whole step, in eighths of a degree.
+        property int turned: 0
+
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+        hoverEnabled: true
+        onClicked: mouse => {
+            if (mouse.button === Qt.MiddleButton)
+                root.toggleOutMute();
+            else
+                root.expanded = !root.expanded;
+        }
+        onWheel: wheel => {
+            turned += wheel.angleDelta.y;
+            while (turned >= 120) {
+                turned -= 120;
+                root.step(1);
+            }
+            while (turned <= -120) {
+                turned += 120;
+                root.step(-1);
+            }
+        }
+
+        Kirigami.Icon {
+            anchors.fill: parent
+            source: Plasmoid.icon
+            active: parent.containsMouse
+        }
+    }
+
+    fullRepresentation: PlasmaExtras.Representation {
+        Layout.minimumWidth: Kirigami.Units.gridUnit * 20
+        Layout.minimumHeight: Kirigami.Units.gridUnit * 16
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 24
+        Layout.preferredHeight: Kirigami.Units.gridUnit * 30
+        collapseMarginsHint: true
+
+        // Shown in place of the mixer while there is no program to run. Once
+        // it is installed, the next try finds it and the mixer comes back.
+        PlasmaExtras.PlaceholderMessage {
+            anchors.centerIn: parent
+            width: parent.width - 4 * Kirigami.Units.gridUnit
+            visible: root.missing
+            iconName: "audio-volume-muted"
+            text: i18n("%1 is not installed", root.command)
+            explanation: root.renamed ? i18n("That is the command in this widget's settings, and no program has that name.") : i18n("This widget shows what the soundmeister command does. Install it, please, and the mixer appears here by itself:")
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !root.renamed
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.TextField {
+                    id: how
+
+                    Layout.fillWidth: true
+                    readOnly: true
+                    text: root.install
+                }
+
+                PlasmaComponents3.Button {
+                    icon.name: "edit-copy"
+                    text: i18n("Copy")
+                    onClicked: {
+                        how.selectAll();
+                        how.copy();
+                        how.deselect();
+                    }
+                }
+            }
+        }
+
+        PlasmaComponents3.ScrollView {
+            id: scroll
+
+            anchors.fill: parent
+            visible: !root.missing
+            contentWidth: availableWidth
+            contentHeight: column.implicitHeight + 2 * Kirigami.Units.largeSpacing
+            PlasmaComponents3.ScrollBar.horizontal.policy: PlasmaComponents3.ScrollBar.AlwaysOff
+
+            Item {
+                width: scroll.availableWidth
+                implicitHeight: column.implicitHeight + 2 * Kirigami.Units.largeSpacing
+
+                ColumnLayout {
+                    id: column
+
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Kirigami.Units.largeSpacing
+                    spacing: Kirigami.Units.smallSpacing
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        visible: text !== ""
+                        text: root.unreachable !== "" ? root.unreachable : root.failure
+                        wrapMode: Text.Wrap
+                        color: Kirigami.Theme.negativeTextColor
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Section {
+                            text: i18n("Presets")
+                        }
+
+                        PlasmaComponents3.ToolButton {
+                            icon.name: "list-add"
+                            text: i18n("New")
+                            onClicked: root.openForm(null)
+                        }
+                    }
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        visible: text !== ""
+                        text: root.presetsFailure
+                        wrapMode: Text.Wrap
+                        color: Kirigami.Theme.negativeTextColor
+                    }
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        visible: root.presets.length === 0 && !root.editing && root.presetsFailure === ""
+                        text: i18n("None yet. A preset switches the output and the input together.")
+                        wrapMode: Text.Wrap
+                        opacity: 0.6
+                    }
+
+                    Repeater {
+                        model: root.presets
+
+                        RowLayout {
+                            id: preset
+
+                            required property var modelData
+
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.smallSpacing
+
+                            PlasmaComponents3.RadioButton {
+                                checked: preset.modelData.active
+                                // A click checks the button by itself, so the binding is put back.
+                                onClicked: {
+                                    root.act(["preset", "apply", "--", preset.modelData.name]);
+                                    checked = Qt.binding(() => preset.modelData.active);
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 0
+
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    text: preset.modelData.name
+                                    elide: Text.ElideRight
+                                }
+
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    text: root.describe(preset.modelData)
+                                    elide: Text.ElideRight
+                                    opacity: 0.6
+                                    font: Kirigami.Theme.smallFont
+                                }
+                            }
+
+                            PlasmaComponents3.ToolButton {
+                                id: change
+
+                                icon.name: "document-edit"
+                                text: i18n("Change or remove %1", preset.modelData.name)
+                                display: PlasmaComponents3.AbstractButton.IconOnly
+                                onClicked: root.openForm(preset.modelData)
+
+                                PlasmaComponents3.ToolTip {
+                                    text: change.text
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: root.editing
+                        implicitHeight: form.implicitHeight + 2 * Kirigami.Units.largeSpacing
+                        radius: Kirigami.Units.smallSpacing
+                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.07)
+
+                        GridLayout {
+                            id: form
+
+                            anchors.fill: parent
+                            anchors.margins: Kirigami.Units.largeSpacing
+                            columns: 2
+                            columnSpacing: Kirigami.Units.smallSpacing
+                            rowSpacing: Kirigami.Units.smallSpacing
+
+                            Kirigami.Heading {
+                                Layout.columnSpan: 2
+                                Layout.fillWidth: true
+                                level: 5
+                                text: root.formOriginal === "" ? i18n("New preset") : i18n("Change %1", root.formOriginal)
+                                elide: Text.ElideRight
+                            }
+
+                            PlasmaComponents3.Label {
+                                text: i18n("Name:")
+                            }
+
+                            PlasmaComponents3.TextField {
+                                id: presetName
+
+                                Layout.fillWidth: true
+                                placeholderText: i18n("Letters, digits, - and _")
+                                onAccepted: save.clicked()
+                                Keys.onEscapePressed: root.editing = false
+                            }
+
+                            PlasmaComponents3.Label {
+                                text: i18n("Output:")
+                            }
+
+                            DevicePicker {
+                                id: presetOutput
+
+                                Layout.fillWidth: true
+                                model: outputs
+                            }
+
+                            PlasmaComponents3.Label {
+                                text: i18n("Input:")
+                            }
+
+                            DevicePicker {
+                                id: presetInput
+
+                                Layout.fillWidth: true
+                                model: inputs
+                            }
+
+                            PlasmaComponents3.Label {
+                                Layout.columnSpan: 2
+                                Layout.fillWidth: true
+                                visible: !root.connected(outputs, presetOutput.picked) || !root.connected(inputs, presetInput.picked)
+                                text: i18n("A device that is not connected takes over when it connects.")
+                                wrapMode: Text.Wrap
+                                opacity: 0.6
+                                font: Kirigami.Theme.smallFont
+                            }
+
+                            RowLayout {
+                                Layout.columnSpan: 2
+                                Layout.fillWidth: true
+                                spacing: Kirigami.Units.smallSpacing
+
+                                PlasmaComponents3.ToolButton {
+                                    visible: root.formOriginal !== ""
+                                    icon.name: "edit-delete"
+                                    text: i18n("Remove")
+                                    onClicked: {
+                                        // Kept now: the form may show another preset by the time the command ends.
+                                        const original = root.formOriginal;
+                                        root.act(["preset", "rm", "--", original], code => {
+                                            if (code === 0 && root.formOriginal === original)
+                                                root.editing = false;
+                                        });
+                                    }
+                                }
+
+                                Item {
+                                    Layout.fillWidth: true
+                                }
+
+                                PlasmaComponents3.Button {
+                                    text: i18n("Cancel")
+                                    onClicked: root.editing = false
+                                }
+
+                                PlasmaComponents3.Button {
+                                    id: save
+
+                                    icon.name: "document-save"
+                                    text: i18n("Save")
+                                    enabled: presetName.text.trim() !== ""
+                                    onClicked: {
+                                        const name = presetName.text.trim();
+                                        // Kept now: the form may show another preset by the time the command ends.
+                                        const original = root.formOriginal;
+                                        const words = ["preset", "save"];
+                                        if (presetOutput.picked !== "")
+                                            words.push("-o", presetOutput.picked);
+                                        if (presetInput.picked !== "")
+                                            words.push("-i", presetInput.picked);
+                                        // After `--` the name is never read as an option.
+                                        words.push("--", name);
+                                        root.act(words, code => {
+                                            if (code !== 0)
+                                                return;
+                                            // Saved under a new name, the preset it was is the one to drop.
+                                            if (original !== "" && original !== name)
+                                                root.act(["preset", "rm", "--", original]);
+                                            if (root.formOriginal === original)
+                                                root.editing = false;
+                                        });
+                                    }
+                                }
+                            }
+
+                            Connections {
+                                function onFormRequested(preset) {
+                                    const kept = device => preset !== null && device !== null;
+                                    presetName.text = preset === null ? "" : preset.name;
+                                    presetOutput.pick(kept(preset?.output ?? null) ? "out:" + preset.output.name : root.startKey(outputs));
+                                    presetInput.pick(kept(preset?.input ?? null) ? "in:" + preset.input.name : root.startKey(inputs));
+                                    presetName.forceActiveFocus();
+                                }
+
+                                target: root
+                            }
+                        }
+                    }
+
+                    Section {
+                        text: i18n("Outputs")
+                    }
+
+                    Repeater {
+                        model: outputs
+
+                        DeviceRow {
+                            Layout.fillWidth: true
+                            key: model.key
+                            title: model.title
+                            status: model.state
+                            volume: model.volume
+                            muted: model.muted
+                            isDefault: model.isDefault
+                            connected: model.connected
+                            ceiling: root.outputCeiling
+                            channelNames: model.channelNames
+                            channelLevels: model.channelLevels
+                        }
+                    }
+
+                    Section {
+                        text: i18n("Inputs")
+                    }
+
+                    Repeater {
+                        model: inputs
+
+                        DeviceRow {
+                            Layout.fillWidth: true
+                            key: model.key
+                            title: model.title
+                            status: model.state
+                            volume: model.volume
+                            muted: model.muted
+                            isDefault: model.isDefault
+                            connected: model.connected
+                            iconBase: "microphone-sensitivity"
+                            channelNames: model.channelNames
+                            channelLevels: model.channelLevels
+                        }
+                    }
+
+                    Section {
+                        text: i18n("Apps")
+                        visible: apps.count > 0
+                    }
+
+                    Repeater {
+                        model: apps
+
+                        LevelRow {
+                            Layout.fillWidth: true
+                            title: model.title
+                            note: model.where === "" ? model.state : model.state + " · " + model.where
+                            volume: model.volume
+                            muted: model.muted
+                            onMoved: percent => root.setVolume(model.key, percent)
+                            onMuteToggled: root.act([model.muted ? "unmute" : "mute", model.key])
+                        }
+                    }
+
+                    PlasmaComponents3.ToolButton {
+                        Layout.fillWidth: true
+                        Layout.topMargin: Kirigami.Units.smallSpacing
+                        visible: silent.count > 0
+                        icon.name: Plasmoid.configuration.showSilent ? "arrow-down" : "arrow-right"
+                        text: i18n("Silent apps (%1)", silent.count)
+                        onClicked: Plasmoid.configuration.showSilent = !Plasmoid.configuration.showSilent
+                    }
+
+                    Repeater {
+                        model: Plasmoid.configuration.showSilent ? silent : null
+
+                        // A silent app's level takes over a second to store, so it is sent once, when the slider is let go.
+                        LevelRow {
+                            Layout.fillWidth: true
+                            title: model.title
+                            volume: model.volume
+                            muted: model.muted
+                            live: false
+                            onMoved: percent => root.setVolume(model.key, percent)
+                            onMuteToggled: root.act([model.muted ? "unmute" : "mute", model.key])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
