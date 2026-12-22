@@ -81,9 +81,10 @@ PlasmoidItem {
     property string failure: ""
     property string unreachable: ""
     property string presetsFailure: ""
-    // The levels set here that the command is still storing, by slot: a row, or
-    // one channel of it. Until it is done, `list` still prints the old level.
+    // The levels set here, by slot: a row, or one channel of it. Each is shown
+    // until a listing that began after its command ended (`settled`), since any earlier one prints the old level.
     property var pending: ({})
+    property var settled: ({})
     // The rows a `set` is running for, and what each sets once that ends, a
     // slot at a time. Two `set`s for one row race, and the one started first can
     // land last, or put back the channel the other one moved.
@@ -100,6 +101,10 @@ PlasmoidItem {
     property bool presetsAgain: false
     // When a wait last returned, in milliseconds.
     property double heard: 0
+    // The number of the wait loop that goes on: one that returns to find a later one running ends there.
+    property int watching: 0
+    // How long a `set` may run before its row stops waiting for it, in milliseconds.
+    readonly property int setLost: 60000
 
     function icon(volume, muted) {
         if (muted || volume <= 0)
@@ -142,26 +147,33 @@ PlasmoidItem {
         return channel < 0 ? key : JSON.stringify([key, channel]);
     }
 
-    // Sets the level of a row, or of one of its `count` channels.
-    function setVolume(key, percent, channel = -1, count = 0) {
+    // Sets the level of a row, or of one of its `count` channels. With a
+    // `step` that is what goes to the command, and `percent` is where it leads.
+    function setVolume(key, percent, channel = -1, count = 0, step = "") {
         const want = {
             "slot": root.slot(key, channel),
             "channel": channel,
             "count": count,
-            "level": Math.min(percent, root.highest)
+            "step": step,
+            "level": step === "" ? Math.min(percent, root.highest) : percent
         };
         root.pending[want.slot] = want.level;
+        delete root.settled[want.slot];
         root.place(key, want.level, channel);
-        if (key in root.sending)
+        if (key in root.sending && Date.now() - root.sending[key] < root.setLost) {
             root.queued[key] = (root.queued[key] || []).filter(other => other.slot !== want.slot).concat([want]);
-        else
-            root.send(key, want);
+            return;
+        }
+        // A `set` that never answered would keep its row waiting for good.
+        delete root.queued[key];
+        root.send(key, want);
     }
 
     // Sets what `want` says on one row, then what was asked for that row meanwhile, if anything.
     function send(key, want) {
-        root.sending[key] = true;
-        let volume = String(want.level);
+        const started = Date.now();
+        root.sending[key] = started;
+        let volume = want.step === "" ? String(want.level) : want.step;
         if (want.channel >= 0) {
             // A volume for each channel, where `+0` leaves one as it is.
             const each = [];
@@ -170,9 +182,12 @@ PlasmoidItem {
             volume = each.join(",");
         }
         root.act(["set", key, volume], () => {
+            // The row gave up on this one and went on.
+            if (root.sending[key] !== started)
+                return;
             const waiting = root.queued[key] || [];
             if (!waiting.some(other => other.slot === want.slot))
-                delete root.pending[want.slot];
+                root.settled[want.slot] = Date.now();
             if (waiting.length > 0) {
                 const next = waiting.shift();
                 if (waiting.length === 0)
@@ -211,8 +226,11 @@ PlasmoidItem {
         // The wheel stops where the slider ends, and leaves alone a level another mixer put above that.
         const ceiling = Math.max(root.outputCeiling, root.outVolume);
         const next = Math.max(0, Math.min(ceiling, root.outVolume + direction * Plasmoid.configuration.step));
-        if (next !== root.outVolume)
-            root.setVolume(root.outKey, next);
+        const by = next - root.outVolume;
+        if (by === 0)
+            return;
+        // Above its top level the command takes a step, where it refuses a level.
+        root.setVolume(root.outKey, next, -1, 0, next > root.highest ? (by > 0 ? "+" : "") + by : "");
     }
 
     function toggleOutMute() {
@@ -320,18 +338,20 @@ PlasmoidItem {
         });
     }
 
-    // Waits for the command to say something changed, then lists again, over
-    // and over. A wait also ends after a minute, since not every change is
-    // heard of.
+    // Waits for the command to say something changed, then lists again, over and
+    // over. A wait also ends after a minute: the command does not hear of every change.
     function watch() {
+        const mine = ++root.watching;
         root.invoke(["wait", "-t", "60"], code => {
             root.heard = Date.now();
             if (code !== 0) {
-                retry.start();
+                if (mine === root.watching)
+                    retry.start();
                 return;
             }
             // The next wait starts before the listing, so no change falls between the two.
-            root.watch();
+            if (mine === root.watching)
+                root.watch();
             soon.restart();
         });
     }
@@ -339,9 +359,8 @@ PlasmoidItem {
     // How long a listing may run before it counts as lost, in milliseconds.
     readonly property int listingLost: 10000
 
-    // Lists the mixer, and the presets while the widget is open. One listing
-    // runs at a time: asked for while one runs, it runs once more when that
-    // one ends, so what is shown is never older than the asking.
+    // Lists the mixer, and the presets while the widget is open. One listing runs at a time:
+    // asked for while one runs, it runs once more after it, so what shows is never older than the asking.
     function refresh() {
         if (root.expanded)
             root.refreshPresets();
@@ -349,10 +368,11 @@ PlasmoidItem {
             root.listAgain = true;
             return;
         }
-        root.listing = Date.now();
+        const started = Date.now();
+        root.listing = started;
         root.invoke(["list", "--json"], (code, printed, complaint) => {
             root.listing = 0;
-            root.show(code, printed, complaint);
+            root.show(code, printed, complaint, started);
             if (root.listAgain) {
                 root.listAgain = false;
                 root.refresh();
@@ -374,7 +394,7 @@ PlasmoidItem {
                     root.presets = JSON.parse(printed);
                     root.presetsPrinted = printed;
                 } catch (e) {
-                    root.presetsFailure = i18n("`%1` printed something this cannot read", root.command);
+                    root.presetsFailure = i18n("`%1` printed something this cannot read: update it and this widget", root.command);
                 }
             }
             if (root.presetsAgain) {
@@ -384,22 +404,28 @@ PlasmoidItem {
         });
     }
 
-    // Puts what `list --json` printed on the rows.
-    function show(code, printed, complaint) {
+    // Puts what `list --json` printed on the rows, for a listing that began at `started`.
+    function show(code, printed, complaint, started) {
         // What a shell answers for a program it cannot find.
         root.missing = code === 127;
         if (code !== 0) {
-            root.unreachable = root.complaintOf(complaint) || i18n("`%1` did not run", root.command);
+            root.unreachable = root.complaintOf(complaint) || i18n("`%1` did not run: check the command in this widget's settings", root.command);
             return;
         }
         let mixer;
         try {
             mixer = JSON.parse(printed);
         } catch (e) {
-            root.unreachable = i18n("`%1` printed something this cannot read", root.command);
+            root.unreachable = i18n("`%1` printed something this cannot read: update it and this widget", root.command);
             return;
         }
         root.unreachable = "";
+        for (const slot in root.settled) {
+            if (root.settled[slot] <= started) {
+                delete root.pending[slot];
+                delete root.settled[slot];
+            }
+        }
         root.sync(outputs, mixer.outputs.map(device => root.deviceRow(device, "out:")));
         root.sync(inputs, mixer.inputs.map(device => root.deviceRow(device, "in:")));
         const rows = mixer.apps.map(root.appRow);
@@ -416,6 +442,8 @@ PlasmoidItem {
 
     Plasmoid.icon: root.icon(root.outVolume, root.outMuted) + (root.inPanel ? "-symbolic" : "")
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
+    // Names come from other programs, and are never read as markup.
+    toolTipTextFormat: Text.PlainText
     toolTipMainText: root.missing ? i18n("%1 is not installed", root.command) : root.outLabel === "" ? i18n("No output") : root.outLabel
     toolTipSubText: {
         if (root.outVolume < 0)
@@ -541,6 +569,22 @@ PlasmoidItem {
         textRole: "choice"
         valueRole: "key"
         onActivated: picker.picked = picker.currentValue
+
+        // Plasma's own row reads the text as markup, and a device's name comes from another program.
+        delegate: PlasmaComponents3.ItemDelegate {
+            id: option
+
+            required property var model
+            required property int index
+
+            width: ListView.view.width
+            highlighted: picker.highlightedIndex === index
+            contentItem: PlasmaComponents3.Label {
+                text: option.model.choice
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+            }
+        }
 
         // A device that connects or goes moves rows, with or without changing how many there are.
         Connections {
@@ -725,6 +769,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         visible: text !== ""
                         text: root.unreachable !== "" ? root.unreachable : root.failure
+                        textFormat: Text.PlainText
                         wrapMode: Text.Wrap
                         color: Kirigami.Theme.negativeTextColor
                     }
@@ -748,6 +793,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         visible: text !== ""
                         text: root.presetsFailure
+                        textFormat: Text.PlainText
                         wrapMode: Text.Wrap
                         color: Kirigami.Theme.negativeTextColor
                     }
@@ -787,12 +833,14 @@ PlasmoidItem {
                                 PlasmaComponents3.Label {
                                     Layout.fillWidth: true
                                     text: preset.modelData.name
+                                    textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                 }
 
                                 PlasmaComponents3.Label {
                                     Layout.fillWidth: true
                                     text: root.describe(preset.modelData)
+                                    textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                     opacity: 0.6
                                     font: Kirigami.Theme.smallFont
@@ -835,6 +883,7 @@ PlasmoidItem {
                                 Layout.fillWidth: true
                                 level: 5
                                 text: root.formOriginal === "" ? i18n("New preset") : i18n("Change %1", root.formOriginal)
+                                textFormat: Text.PlainText
                                 elide: Text.ElideRight
                             }
 
@@ -846,9 +895,25 @@ PlasmoidItem {
                                 id: presetName
 
                                 Layout.fillWidth: true
+                                // Whether another preset has this name: saving under it would replace that one.
+                                readonly property bool taken: root.presets.some(preset => preset.name === text.trim() && preset.name !== root.formOriginal)
+
                                 placeholderText: i18n("Letters, digits, - and _")
-                                onAccepted: save.clicked()
+                                onAccepted: {
+                                    if (save.enabled)
+                                        save.clicked();
+                                }
                                 Keys.onEscapePressed: root.editing = false
+                            }
+
+                            PlasmaComponents3.Label {
+                                Layout.columnSpan: 2
+                                Layout.fillWidth: true
+                                visible: presetName.taken
+                                text: i18n("Another preset has that name: change it there, or pick another name.")
+                                wrapMode: Text.Wrap
+                                color: Kirigami.Theme.negativeTextColor
+                                font: Kirigami.Theme.smallFont
                             }
 
                             PlasmaComponents3.Label {
@@ -876,7 +941,7 @@ PlasmoidItem {
                             PlasmaComponents3.Label {
                                 Layout.columnSpan: 2
                                 Layout.fillWidth: true
-                                visible: !root.connected(outputs, presetOutput.picked) || !root.connected(inputs, presetInput.picked)
+                                visible: (presetOutput.picked !== "" && !root.connected(outputs, presetOutput.picked)) || (presetInput.picked !== "" && !root.connected(inputs, presetInput.picked))
                                 text: i18n("A device that is not connected takes over when it connects.")
                                 wrapMode: Text.Wrap
                                 opacity: 0.6
@@ -916,10 +981,9 @@ PlasmoidItem {
 
                                     icon.name: "document-save"
                                     text: i18n("Save")
-                                    enabled: presetName.text.trim() !== ""
+                                    enabled: presetName.text.trim() !== "" && !presetName.taken
                                     onClicked: {
                                         const name = presetName.text.trim();
-                                        // Kept now: the form may show another preset by the time the command ends.
                                         const original = root.formOriginal;
                                         const words = ["preset", "save"];
                                         if (presetOutput.picked !== "")

@@ -33,8 +33,8 @@ ColumnLayout {
     property bool compact: false
     // The level the slider was moved to by hand and that is still to be sent, -1 for none.
     property int wanted: -1
-    // A level above 100 is drawn in the colours KDE's own volume display gives it:
-    // the one for a warning up to this level, the one for an error past it.
+    // A level above 100 is drawn in the theme's colour for a warning up to this
+    // level, and in the one for an error past it.
     readonly property int loud: 125
 
     signal moved(int percent)
@@ -90,12 +90,14 @@ ColumnLayout {
         PlasmaComponents3.Label {
             Layout.fillWidth: true
             text: row.title
+            textFormat: Text.PlainText
             elide: Text.ElideRight
             opacity: row.present ? 1 : 0.6
         }
 
         PlasmaComponents3.Label {
             text: row.note
+            textFormat: Text.PlainText
             visible: text !== ""
             opacity: 0.6
             font: Kirigami.Theme.smallFont
@@ -129,6 +131,7 @@ ColumnLayout {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 6
             visible: row.compact
             text: row.title
+            textFormat: Text.PlainText
             elide: Text.ElideRight
         }
 
@@ -149,9 +152,8 @@ ColumnLayout {
         PlasmaComponents3.Slider {
             id: slider
 
-            // The level the slider showed when it was pressed, whether that press
-            // landed on the handle, and how far along the slider the pointer has
-            // gone since.
+            // The level shown when the slider was pressed, whether the press landed
+            // on the handle, and how far along the slider the pointer has gone since.
             property int heldAt: 0
             property bool byHandle: false
             property real travel: 0
