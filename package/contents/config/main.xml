@@ -11,7 +11,13 @@
     <entry name="step" type="Int">
       <default>5</default>
     </entry>
+    <entry name="compact" type="Bool">
+      <default>false</default>
+    </entry>
     <entry name="showSilent" type="Bool">
+      <default>false</default>
+    </entry>
+    <entry name="showSilentRecorders" type="Bool">
       <default>false</default>
     </entry>
   </group>

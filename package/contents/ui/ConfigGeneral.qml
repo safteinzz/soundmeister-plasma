@@ -8,7 +8,9 @@ KCM.SimpleKCM {
 
     property alias cfg_command: command.text
     property alias cfg_step: step.value
+    property alias cfg_compact: compact.checked
     property alias cfg_showSilent: showSilent.checked
+    property alias cfg_showSilentRecorders: showSilentRecorders.checked
     // KDE's setting for levels above 100, with no item when its module does not load.
     readonly property Loader above100: Loader {
         source: "Above100.qml"
@@ -39,11 +41,29 @@ KCM.SimpleKCM {
             to: 20
         }
 
+        QQC2.RadioButton {
+            Kirigami.FormData.label: i18n("Layout:")
+            text: i18n("Comfortable")
+            checked: !compact.checked
+        }
+
+        QQC2.RadioButton {
+            id: compact
+
+            text: i18n("Compact")
+        }
+
         QQC2.CheckBox {
             id: showSilent
 
             Kirigami.FormData.label: i18n("Silent apps:")
-            text: i18n("Show them when the widget opens")
+            text: i18n("Show silent outputs when the widget opens")
+        }
+
+        QQC2.CheckBox {
+            id: showSilentRecorders
+
+            text: i18n("Show silent inputs when the widget opens")
         }
 
         QQC2.CheckBox {

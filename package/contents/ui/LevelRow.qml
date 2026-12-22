@@ -1,5 +1,6 @@
 // One row of the mixer: a name, and under it a mute button, a slider and the
-// level. A channel's row is one line: its name, the slider and the level.
+// level. A channel's row is one line: its name, the slider, and how loud it is
+// next to the loudest channel, which is at 100.
 
 import QtQuick
 import QtQuick.Layouts
@@ -10,8 +11,10 @@ ColumnLayout {
     id: row
 
     property string title
-    // What goes at the right of the title: a state, or where an app plays.
+    // What goes at the right of the title: a state, where an app plays or records, or both.
     property string note
+    // Whether the note is a button, for an app that can go to another device.
+    property bool movable: false
     // The level in percent, or -1 for a device that is not connected.
     property int volume: -1
     property bool muted: false
@@ -29,6 +32,8 @@ ColumnLayout {
     // Whether the row has channels to show under it, and whether they are shown.
     property bool expandable: false
     property bool expanded: false
+    // Whether there is room between the title and the slider.
+    property bool roomy: false
     // A channel's row: the title goes where the mute button is on the others.
     property bool compact: false
     // The level the slider was moved to by hand and that is still to be sent, -1 for none.
@@ -38,9 +43,14 @@ ColumnLayout {
     readonly property int loud: 125
 
     signal moved(int percent)
+    // A hand took hold of the slider, and let it go once its last level was sent.
+    signal grabbed()
+    signal released()
     signal picked()
     signal muteToggled()
     signal expandToggled()
+    // The note was clicked: a menu opens under `button`.
+    signal moveRequested(Item button)
 
     function icon() {
         if (row.muted || row.volume <= 0)
@@ -67,7 +77,7 @@ ColumnLayout {
             row.moved(row.wanted);
     }
 
-    spacing: 0
+    spacing: row.roomy ? Kirigami.Units.smallSpacing : 0
     onVolumeChanged: row.show()
     onCeilingChanged: row.show()
     Component.onCompleted: row.show()
@@ -96,11 +106,45 @@ ColumnLayout {
         }
 
         PlasmaComponents3.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 14
             text: row.note
             textFormat: Text.PlainText
-            visible: text !== ""
+            elide: Text.ElideRight
+            visible: text !== "" && !row.movable
             opacity: 0.6
             font: Kirigami.Theme.smallFont
+        }
+
+        PlasmaComponents3.ToolButton {
+            id: move
+
+            // A fixed width, never a share of the row's: the row asks its buttons how wide to be, and the two would go round.
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 14
+            Layout.preferredHeight: Kirigami.Units.iconSizes.small + 2 * Kirigami.Units.smallSpacing
+            visible: row.movable
+            Accessible.name: i18n("Move %1, now: %2", row.title, row.note)
+            onClicked: row.moveRequested(move)
+
+            // The button's own text would read a device's name as markup.
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    text: row.note
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    opacity: 0.6
+                    font: Kirigami.Theme.smallFont
+                }
+
+                Kirigami.Icon {
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    source: "arrow-down"
+                    opacity: 0.6
+                }
+            }
         }
 
         PlasmaComponents3.ToolButton {
@@ -202,6 +246,7 @@ ColumnLayout {
             onPressedChanged: {
                 if (pressed) {
                     row.wanted = -1;
+                    row.grabbed();
                     slider.heldAt = Math.round(slider.value);
                     const at = hand.point.pressPosition.x;
                     slider.byHandle = hand.active && at >= slider.handle.x && at <= slider.handle.x + slider.handle.width;
@@ -210,6 +255,7 @@ ColumnLayout {
                 throttle.stop();
                 row.send();
                 row.wanted = -1;
+                row.released();
                 row.show();
             }
 
@@ -249,7 +295,7 @@ ColumnLayout {
         PlasmaComponents3.Label {
             Layout.minimumWidth: widest.advanceWidth
             horizontalAlignment: Text.AlignRight
-            text: Math.round(slider.value) + "%"
+            text: Math.round(slider.value) + (row.compact ? "" : "%")
             color: slider.value <= 100 ? Kirigami.Theme.textColor : slider.value <= row.loud ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.negativeTextColor
         }
     }

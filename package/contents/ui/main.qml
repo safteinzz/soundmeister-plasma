@@ -20,6 +20,9 @@ PlasmoidItem {
         PlasmaCore.Types.LeftEdge,
     ].includes(Plasmoid.location)
 
+    // Whether the layout is the comfortable one: more space, and a line between sections.
+    readonly property bool roomy: !Plasmoid.configuration.compact
+
     // The default output, which the icon, the tooltip and the wheel go by.
     property string outKey: ""
     property string outLabel: ""
@@ -81,13 +84,13 @@ PlasmoidItem {
     property string failure: ""
     property string unreachable: ""
     property string presetsFailure: ""
-    // The levels set here, by slot: a row, or one channel of it. Each is shown
-    // until a listing that began after its command ended (`settled`), since any earlier one prints the old level.
+    // What was set here, by slot: the volume of a row, or its balance. Each is shown
+    // until a listing that began after its command ended (`settled`), since any earlier one prints the old one.
     property var pending: ({})
     property var settled: ({})
     // The rows a `set` is running for, and what each sets once that ends, a
     // slot at a time. Two `set`s for one row race, and the one started first can
-    // land last, or put back the channel the other one moved.
+    // land last, or put back what the other one moved.
     property var sending: ({})
     property var queued: ({})
     // The level each device was at when `rebalance` was last run for it. One
@@ -142,24 +145,45 @@ PlasmoidItem {
         });
     }
 
-    // What a slider sets: the row called `key`, or its channel number `channel` when that is not -1.
-    function slot(key, channel) {
-        return channel < 0 ? key : JSON.stringify([key, channel]);
+    // The slot of a device's balance. The slot of a row's volume is its key.
+    function balanceSlot(key) {
+        return "balance " + key;
     }
 
-    // Sets the level of a row, or of one of its `count` channels. With a
-    // `step` that is what goes to the command, and `percent` is where it leads.
-    function setVolume(key, percent, channel = -1, count = 0, step = "") {
-        const want = {
-            "slot": root.slot(key, channel),
-            "channel": channel,
-            "count": count,
-            "step": step,
-            "level": step === "" ? Math.min(percent, root.highest) : percent
-        };
-        root.pending[want.slot] = want.level;
+    // Sets the volume of a row. With a `step` that is what goes to the
+    // command, and `percent` is where it leads.
+    function setVolume(key, percent, step = "") {
+        const level = step === "" ? Math.min(percent, root.highest) : percent;
+        root.place(key, "volume", level);
+        root.ask(key, {
+            "slot": key,
+            "shown": level,
+            "volume": step === "" ? String(level) : step
+        });
+    }
+
+    // Sets how loud each channel of a device is next to the others.
+    function setBalance(key, shares) {
+        const shown = root.scaled(shares).join(",");
+        root.place(key, "channelShares", shown);
+        root.ask(key, {
+            "slot": root.balanceSlot(key),
+            "shown": shown,
+            "volume": shares.join(":")
+        });
+    }
+
+    // `shares` as the command lists them once set: only how they compare
+    // counts, so the loudest is 100. Rounded twice, as there.
+    function scaled(shares) {
+        const top = Math.max(...shares);
+        return shares.map(share => Math.round(Math.round(share / top * 1000) / 10));
+    }
+
+    // Runs `want` for the row called `key`, or keeps it for when the `set` that row waits for is done.
+    function ask(key, want) {
+        root.pending[want.slot] = want.shown;
         delete root.settled[want.slot];
-        root.place(key, want.level, channel);
         if (key in root.sending && Date.now() - root.sending[key] < root.setLost) {
             root.queued[key] = (root.queued[key] || []).filter(other => other.slot !== want.slot).concat([want]);
             return;
@@ -173,15 +197,7 @@ PlasmoidItem {
     function send(key, want) {
         const started = Date.now();
         root.sending[key] = started;
-        let volume = want.step === "" ? String(want.level) : want.step;
-        if (want.channel >= 0) {
-            // A volume for each channel, where `+0` leaves one as it is.
-            const each = [];
-            for (let i = 0; i < want.count; i++)
-                each.push(i === want.channel ? volume : "+0");
-            volume = each.join(",");
-        }
-        root.act(["set", key, volume], () => {
+        root.act(["set", key, want.volume], () => {
             // The row gave up on this one and went on.
             if (root.sending[key] !== started)
                 return;
@@ -199,22 +215,14 @@ PlasmoidItem {
         });
     }
 
-    // Shows `percent` on the row called `key`, or on one channel of it, before the command has answered.
-    function place(key, percent, channel = -1) {
-        if (channel < 0 && key === root.outKey)
-            root.outVolume = percent;
-        for (const model of [outputs, inputs, apps, silent]) {
+    // Shows `value` as the `role` of the row called `key`, before the command has answered.
+    function place(key, role, value) {
+        if (role === "volume" && key === root.outKey)
+            root.outVolume = value;
+        for (const model of [outputs, inputs, recorders, apps, silent, silentRecorders]) {
             for (let i = 0; i < model.count; i++) {
-                const row = model.get(i);
-                if (row.key !== key)
-                    continue;
-                if (channel < 0) {
-                    model.setProperty(i, "volume", percent);
-                } else {
-                    const levels = row.channelLevels.split(",");
-                    levels[channel] = String(percent);
-                    model.setProperty(i, "channelLevels", levels.join(","));
-                }
+                if (model.get(i).key === key)
+                    model.setProperty(i, role, value);
             }
         }
     }
@@ -230,7 +238,7 @@ PlasmoidItem {
         if (by === 0)
             return;
         // Above its top level the command takes a step, where it refuses a level.
-        root.setVolume(root.outKey, next, -1, 0, next > root.highest ? (by > 0 ? "+" : "") + by : "");
+        root.setVolume(root.outKey, next, next > root.highest ? (by > 0 ? "+" : "") + by : "");
     }
 
     function toggleOutMute() {
@@ -238,9 +246,9 @@ PlasmoidItem {
             root.act([root.outMuted ? "unmute" : "mute", root.outKey]);
     }
 
-    // The level to show for a slot: the one set here while the command stores it, else the one listed.
-    function level(slot, volume) {
-        return slot in root.pending ? root.pending[slot] : volume;
+    // What to show for a slot: what was set here while the command stores it, else what is listed.
+    function level(slot, listed) {
+        return slot in root.pending ? root.pending[slot] : listed;
     }
 
     // A ListModel role holds one type, so a missing level is -1 and a missing
@@ -248,8 +256,8 @@ PlasmoidItem {
     // model of its own, rebuilt with its sliders at every change.
     function deviceRow(device, prefix) {
         const key = prefix + device.name;
-        // A command from before channels were listed prints none.
-        const channels = device.channels || [];
+        // A command from before balances were listed can set none, so its channels are left out.
+        const channels = (device.channels || []).filter(channel => channel.balance !== undefined);
         return {
             "key": key,
             "title": device.label,
@@ -261,7 +269,7 @@ PlasmoidItem {
             "choice": device.connected ? device.label : i18n("%1 (not connected)", device.label),
             "where": "",
             "channelNames": JSON.stringify(channels.map(channel => channel.name)),
-            "channelLevels": channels.map((channel, i) => root.level(root.slot(key, i), channel.volume)).join(",")
+            "channelShares": root.level(root.balanceSlot(key), channels.map(channel => channel.balance).join(","))
         };
     }
 
@@ -298,8 +306,15 @@ PlasmoidItem {
         return inUse;
     }
 
-    function appRow(app) {
-        const key = "app:" + app.id;
+    // The row of an app as it plays, or with `records` as it records: one that
+    // does both has a row for each. `devices` are the ones it can go to. A
+    // recorder of what an output plays is on none of them, and stays there.
+    function appRow(app, records, devices) {
+        const key = (records ? "rec:" : "app:") + app.id;
+        const device = records ? app.input : app.output;
+        // A command from before the names were listed prints none, and then the label has to tell.
+        const name = (records ? app.input_name : app.output_name) || "";
+        const on = devices.find(it => it.connected && (name === "" ? it.label === device : it.name === name));
         return {
             "key": key,
             "title": app.name,
@@ -308,8 +323,35 @@ PlasmoidItem {
             "isDefault": false,
             "connected": true,
             "state": app.state,
-            "where": app.output === null ? "" : app.output
+            "where": device === null ? "" : device,
+            "whereKey": on === undefined ? "" : (records ? "in:" : "out:") + on.name,
+            "records": records
         };
+    }
+
+    // Whether an app's row goes in the list of silent ones. The cpal library
+    // names an app after its process number, so no app comes back to such a
+    // row. One under 300 is from a sandbox, where it is the same at every start.
+    function isSilent(row) {
+        const made = /^cpal-pulseaudio-(\d+)$/.exec(row.title);
+        return row.state === "silent" && (made === null || Number(made[1]) < 300);
+    }
+
+    // Where an app can go: each connected output, or with `records` each input,
+    // the default one first. Sent there by `out` or `in`, the app follows the default again.
+    function places(records) {
+        const model = records ? inputs : outputs;
+        const found = [];
+        for (let i = 0; i < model.count; i++) {
+            const row = model.get(i);
+            if (!row.connected)
+                continue;
+            if (row.isDefault)
+                found.unshift({"handle": records ? "in" : "out", "key": row.key, "label": i18n("Default: %1", row.title)});
+            else
+                found.push({"handle": row.key, "key": row.key, "label": row.title});
+        }
+        return found;
     }
 
     // Makes `model` hold `rows` in their order, changing rows in place so a
@@ -428,9 +470,13 @@ PlasmoidItem {
         }
         root.sync(outputs, mixer.outputs.map(device => root.deviceRow(device, "out:")));
         root.sync(inputs, mixer.inputs.map(device => root.deviceRow(device, "in:")));
-        const rows = mixer.apps.map(root.appRow);
-        root.sync(apps, rows.filter(row => row.state !== "silent"));
-        root.sync(silent, rows.filter(row => row.state === "silent"));
+        const playing = mixer.apps.map(app => root.appRow(app, false, mixer.outputs));
+        // A command from before recorders were listed prints none.
+        const recording = (mixer.recorders || []).map(app => root.appRow(app, true, mixer.inputs));
+        root.sync(apps, playing.filter(row => row.state !== "silent"));
+        root.sync(recorders, recording.filter(row => row.state !== "silent"));
+        root.sync(silent, playing.filter(root.isSilent));
+        root.sync(silentRecorders, recording.filter(root.isSilent));
 
         const output = mixer.outputs.find(device => device.default);
         root.outKey = output ? "out:" + output.name : "";
@@ -468,12 +514,21 @@ PlasmoidItem {
         id: inputs
     }
 
+    // The apps that record.
+    ListModel {
+        id: recorders
+    }
+
     ListModel {
         id: apps
     }
 
     ListModel {
         id: silent
+    }
+
+    ListModel {
+        id: silentRecorders
     }
 
     // KDE's setting for levels above 100, with no item when its module does not load.
@@ -600,7 +655,7 @@ PlasmoidItem {
         }
     }
 
-    // An output or input: its row, then a slider for each channel while they are shown.
+    // An output or input: its row, then a slider for each channel while they are shown, which set its balance.
     component DeviceRow: ColumnLayout {
         id: device
 
@@ -614,21 +669,48 @@ PlasmoidItem {
         property bool connected: true
         property int ceiling: 100
         property string iconBase: "audio-volume"
-        // The channels as `deviceRow` wrote them: their names, and their levels.
+        // The channels as `deviceRow` wrote them: their names, and how loud each is next to the loudest, at 100.
         property string channelNames: "[]"
-        property string channelLevels: ""
+        property string channelShares: ""
         readonly property var names: JSON.parse(device.channelNames)
-        readonly property var levels: device.channelLevels === "" ? [] : device.channelLevels.split(",").map(Number)
-        readonly property bool uneven: device.levels.some(level => level !== device.levels[0])
+        // The balance while one of its sliders is held, null while none is. The
+        // loudest is not put back at 100 until it is let go: the other sliders
+        // would move under a hand that holds one, and each step would start from
+        // another balance than the drag did.
+        property var held: null
+        readonly property var shares: device.held !== null ? device.held : device.channelShares === "" ? [] : device.channelShares.split(",").map(Number)
         property bool channelsShown: false
 
-        spacing: 0
+        // The balance in one line: two channels as `90:100`, and of more only those
+        // under the loudest, by name. With every channel as loud there is nothing to
+        // say, except over the open sliders, whose numbers would read as volumes.
+        function balance() {
+            if (device.shares.every(share => share === 100))
+                return device.channelsShown ? i18n("Balance") : "";
+            const shares = device.shares.length === 2 ? device.shares.join(":")
+                : device.names.map((name, i) => name + " " + device.shares[i]).filter((part, i) => device.shares[i] !== 100).join(" · ");
+            return i18n("Balance: %1", shares);
+        }
+
+        // Puts channel number `index` at `share`, next to the others as they show.
+        function weigh(index, share) {
+            const next = device.shares.slice();
+            next[index] = share;
+            // A balance with no channel to hear is none, and the command refuses it.
+            if (next.every(share => share === 0))
+                next[index] = 1;
+            if (device.held !== null)
+                device.held = next;
+            root.setBalance(device.key, next);
+        }
+
+        spacing: root.roomy ? Kirigami.Units.smallSpacing : 0
 
         LevelRow {
             Layout.fillWidth: true
+            roomy: root.roomy
             title: device.title
-            // With its channels folded away, a device that is off balance says so here.
-            note: device.status !== "" || device.channelsShown || !device.uneven ? device.status : device.levels.map(level => level + "%").join(" · ")
+            note: device.status !== "" ? device.status : device.balance()
             volume: device.volume
             muted: device.muted
             selectable: true
@@ -655,19 +737,109 @@ PlasmoidItem {
                 Layout.leftMargin: Kirigami.Units.largeSpacing
                 compact: true
                 title: modelData
-                volume: index < device.levels.length ? device.levels[index] : -1
+                volume: index < device.shares.length ? device.shares[index] : -1
                 muted: device.muted
-                ceiling: device.ceiling
-                onMoved: percent => root.setVolume(device.key, percent, index, device.names.length)
+                onGrabbed: device.held = device.shares.slice()
+                onMoved: share => device.weigh(index, share)
+                onReleased: device.held = null
             }
         }
     }
 
+    // An app as it plays or as it records.
+    component AppRow: LevelRow {
+        id: app
+
+        required property var model
+
+        Layout.fillWidth: true
+        roomy: root.roomy
+        title: app.model.title
+        // The label above the rows says playing, recording or silent, so only a paused app says its state.
+        note: (app.model.state === "paused" ? [app.model.state, app.model.where] : [app.model.where]).filter(part => part !== "").join(" · ")
+        volume: app.model.volume
+        muted: app.model.muted
+        iconBase: app.model.records ? "microphone-sensitivity" : "audio-volume"
+        // A silent app's level takes over a second to store, so it is sent once, when the slider is let go.
+        live: app.model.state !== "silent"
+        movable: app.model.whereKey !== ""
+        onMoved: percent => root.setVolume(app.model.key, percent)
+        onMuteToggled: root.act([app.model.muted ? "unmute" : "mute", app.model.key])
+        onMoveRequested: button => {
+            // Emptied first, so every row is made anew: a click ticks its row by itself, and a refused move would leave it ticked.
+            menu.places = [];
+            menu.places = root.places(app.model.records);
+            menu.popup(button, 0, button.height);
+        }
+
+        PlasmaComponents3.Menu {
+            id: menu
+
+            property var places: []
+
+            Repeater {
+                model: menu.places
+
+                PlasmaComponents3.MenuItem {
+                    id: place
+
+                    required property var modelData
+
+                    text: place.modelData.label
+                    checkable: true
+                    autoExclusive: true
+                    checked: place.modelData.key === app.model.whereKey
+                    // The label shows no underlined letter, and pressing that letter would tick the row and move nothing.
+                    Kirigami.MnemonicData.enabled: false
+                    // Plasma's own item reads the text as markup, and a device's name comes from another program.
+                    contentItem: RowLayout {
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Item {
+                            Layout.preferredWidth: place.indicator.width
+                        }
+
+                        PlasmaComponents3.Label {
+                            Layout.fillWidth: true
+                            text: place.modelData.label
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                        }
+                    }
+                    onTriggered: root.act(["move", app.model.key, place.modelData.handle])
+                }
+            }
+        }
+    }
+
+    // The line above a section in the comfortable layout.
+    component Divider: Kirigami.Separator {
+        Layout.fillWidth: true
+        visible: root.roomy
+    }
+
     component Section: Kirigami.Heading {
         Layout.fillWidth: true
-        Layout.topMargin: Kirigami.Units.smallSpacing
-        level: 5
-        opacity: 0.7
+        Layout.topMargin: root.roomy ? 0 : Kirigami.Units.smallSpacing
+        level: root.roomy ? 4 : 5
+        font.weight: root.roomy ? Font.DemiBold : Font.Normal
+        opacity: root.roomy ? 1 : 0.7
+    }
+
+    // What the rows under it have in common, inside a section.
+    component Group: PlasmaComponents3.Label {
+        Layout.fillWidth: true
+        font: root.roomy ? Kirigami.Theme.defaultFont : Kirigami.Theme.smallFont
+        opacity: 0.6
+    }
+
+    // A button that shows or hides the rows under it.
+    component Fold: PlasmaComponents3.ToolButton {
+        property bool open: false
+
+        Layout.fillWidth: true
+        Layout.topMargin: root.roomy ? 0 : Kirigami.Units.smallSpacing
+        icon.name: open ? "arrow-down" : "arrow-right"
     }
 
     compactRepresentation: MouseArea {
@@ -704,8 +876,8 @@ PlasmoidItem {
     fullRepresentation: PlasmaExtras.Representation {
         Layout.minimumWidth: Kirigami.Units.gridUnit * 20
         Layout.minimumHeight: Kirigami.Units.gridUnit * 16
-        Layout.preferredWidth: Kirigami.Units.gridUnit * 24
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 30
+        Layout.preferredWidth: Kirigami.Units.gridUnit * (root.roomy ? 26 : 24)
+        Layout.preferredHeight: Kirigami.Units.gridUnit * (root.roomy ? 36 : 30)
         collapseMarginsHint: true
 
         // Shown in place of the mixer while there is no program to run. Once
@@ -749,12 +921,16 @@ PlasmoidItem {
             anchors.fill: parent
             visible: !root.missing
             contentWidth: availableWidth
-            contentHeight: column.implicitHeight + 2 * Kirigami.Units.largeSpacing
+            contentHeight: page.implicitHeight
             PlasmaComponents3.ScrollBar.horizontal.policy: PlasmaComponents3.ScrollBar.AlwaysOff
 
             Item {
+                id: page
+
+                readonly property int margin: root.roomy ? Kirigami.Units.gridUnit : Kirigami.Units.largeSpacing
+
                 width: scroll.availableWidth
-                implicitHeight: column.implicitHeight + 2 * Kirigami.Units.largeSpacing
+                implicitHeight: column.implicitHeight + 2 * page.margin
 
                 ColumnLayout {
                     id: column
@@ -762,8 +938,8 @@ PlasmoidItem {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
-                    anchors.margins: Kirigami.Units.largeSpacing
-                    spacing: Kirigami.Units.smallSpacing
+                    anchors.margins: page.margin
+                    spacing: root.roomy ? 1.5 * Kirigami.Units.largeSpacing : Kirigami.Units.smallSpacing
 
                     PlasmaComponents3.Label {
                         Layout.fillWidth: true
@@ -1019,6 +1195,8 @@ PlasmoidItem {
                         }
                     }
 
+                    Divider {}
+
                     Section {
                         text: i18n("Outputs")
                     }
@@ -1037,9 +1215,11 @@ PlasmoidItem {
                             connected: model.connected
                             ceiling: root.outputCeiling
                             channelNames: model.channelNames
-                            channelLevels: model.channelLevels
+                            channelShares: model.channelShares
                         }
                     }
+
+                    Divider {}
 
                     Section {
                         text: i18n("Inputs")
@@ -1059,51 +1239,74 @@ PlasmoidItem {
                             connected: model.connected
                             iconBase: "microphone-sensitivity"
                             channelNames: model.channelNames
-                            channelLevels: model.channelLevels
+                            channelShares: model.channelShares
                         }
                     }
 
+                    Divider {
+                        visible: root.roomy && apps.count + recorders.count > 0
+                    }
+
                     Section {
-                        text: i18n("Apps")
+                        text: i18n("Active Apps")
+                        visible: apps.count + recorders.count > 0
+                    }
+
+                    Group {
+                        text: i18n("Playing")
                         visible: apps.count > 0
                     }
 
                     Repeater {
                         model: apps
 
-                        LevelRow {
-                            Layout.fillWidth: true
-                            title: model.title
-                            note: model.where === "" ? model.state : model.state + " · " + model.where
-                            volume: model.volume
-                            muted: model.muted
-                            onMoved: percent => root.setVolume(model.key, percent)
-                            onMuteToggled: root.act([model.muted ? "unmute" : "mute", model.key])
-                        }
+                        AppRow {}
                     }
 
-                    PlasmaComponents3.ToolButton {
-                        Layout.fillWidth: true
-                        Layout.topMargin: Kirigami.Units.smallSpacing
+                    Group {
+                        text: i18n("Recording")
+                        visible: recorders.count > 0
+                    }
+
+                    Repeater {
+                        model: recorders
+
+                        AppRow {}
+                    }
+
+                    Divider {
+                        visible: root.roomy && silent.count + silentRecorders.count > 0
+                    }
+
+                    Section {
+                        text: i18n("Silent Apps")
+                        visible: silent.count + silentRecorders.count > 0
+                    }
+
+                    Fold {
                         visible: silent.count > 0
-                        icon.name: Plasmoid.configuration.showSilent ? "arrow-down" : "arrow-right"
-                        text: i18n("Silent apps (%1)", silent.count)
+                        open: Plasmoid.configuration.showSilent
+                        text: i18n("Silent outputs (%1)", silent.count)
                         onClicked: Plasmoid.configuration.showSilent = !Plasmoid.configuration.showSilent
                     }
 
                     Repeater {
                         model: Plasmoid.configuration.showSilent ? silent : null
 
-                        // A silent app's level takes over a second to store, so it is sent once, when the slider is let go.
-                        LevelRow {
-                            Layout.fillWidth: true
-                            title: model.title
-                            volume: model.volume
-                            muted: model.muted
-                            live: false
-                            onMoved: percent => root.setVolume(model.key, percent)
-                            onMuteToggled: root.act([model.muted ? "unmute" : "mute", model.key])
-                        }
+                        AppRow {}
+                    }
+
+                    Fold {
+                        visible: silentRecorders.count > 0
+                        open: Plasmoid.configuration.showSilentRecorders
+                        text: i18n("Silent inputs (%1)", silentRecorders.count)
+                        onClicked: Plasmoid.configuration.showSilentRecorders = !Plasmoid.configuration.showSilentRecorders
+                    }
+
+                    Repeater {
+                        model: Plasmoid.configuration.showSilentRecorders ? silentRecorders : null
+
+                        AppRow {}
                     }
                 }
             }

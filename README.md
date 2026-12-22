@@ -2,7 +2,7 @@
 
 A volume mixer for the Plasma 6 panel that also shows the apps silent right now, so the one about to ring can be turned down before it does. It is the face of the [`soundmeister`](https://crates.io/crates/soundmeister) command, which does the work.
 
-![The widget open: two presets, the outputs and inputs with a headset that is away, two apps playing and two silent](https://raw.githubusercontent.com/safteinzz/soundmeister-plasma/main/readme-assets/widget.png)
+![The widget open: two presets, the outputs and inputs with a headset that is away, a call muted while a recorder goes on, two apps playing, and the silent ones folded away](https://raw.githubusercontent.com/safteinzz/soundmeister-plasma/main/readme-assets/widget.png)
 
 ## Install
 
@@ -16,10 +16,13 @@ It shows up in the system tray after the next login, or after `systemctl --user 
 
 ## What it does
 
-- Lists every output, input and app with a slider, the silent apps under their own heading.
+- Lists every output, input and app with a slider, the silent apps in a section of their own, what they play and what they record folded away until you want it.
+- Shows which apps are recording, each with its own mute and slider, so a call can stop hearing you while a recording goes on.
+- Sends one app to another output, or a recording one to another microphone, from the device name on its row.
 - Makes a device the default with one click, one that is not connected too: it is `waiting`, and takes over when it connects.
 - Keeps presets, an output and an input under one name, and switches both with one click.
-- Opens a device into one slider for each channel, and puts a balance back when another program levels it.
+- Opens a device into one slider for each channel, which sets how loud it is next to the loudest whatever the volume is, and puts a balance back when another program levels it.
+- Comes in two layouts, comfortable and compact, picked in its settings.
 - Lets outputs go up to 150% when KDE's own "Raise maximum volume" is on, so the volume keys and the sliders agree.
 
 ## Replace KDE's volume icon
