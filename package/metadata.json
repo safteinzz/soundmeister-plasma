@@ -14,7 +14,7 @@
         "Id": "com.github.safteinzz.soundmeister",
         "License": "AGPL-3.0-only",
         "Name": "soundmeister",
-        "Version": "0.1.0",
+        "Version": "0.1.1",
         "Website": "https://github.com/safteinzz/soundmeister-plasma"
     },
     "X-Plasma-API-Minimum-Version": "6.0",
