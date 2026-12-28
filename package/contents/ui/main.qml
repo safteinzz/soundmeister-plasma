@@ -96,6 +96,15 @@ PlasmoidItem {
     // The level each device was at when `rebalance` was last run for it. One
     // that is still levelled at that level cannot hold a balance, and is left alone.
     property var rebalanced: ({})
+    // What `list --json` last printed, to put on the rows again when a device is picked.
+    property var mixer: null
+    // The device picked here for `out:` and for `in:`, shown as the default until a
+    // listing that began after its command ended (`done`) agrees: WirePlumber can take seconds to switch.
+    // One made over another (`hurried`) stays until `pickLost`: the switches before it land meanwhile, and one may agree.
+    property var picks: ({})
+    // The keys of the output and the input chosen, connected or not, which the presets go by.
+    property string outputChoice: ""
+    property string inputChoice: ""
     // When the listing that is running started, in milliseconds, 0 for none,
     // and whether another was asked for meanwhile. The same for the presets.
     property double listing: 0
@@ -143,6 +152,67 @@ PlasmoidItem {
                 done(code);
             root.refresh();
         });
+    }
+
+    // Shows the devices called `keys` as the defaults, then runs `words`, which makes them so.
+    function choose(keys, words) {
+        const made = {};
+        for (const key of keys) {
+            const prefix = key.startsWith("in:") ? "in:" : "out:";
+            made[prefix] = {"key": key, "done": 0, "hurried": prefix in root.picks};
+        }
+        Object.assign(root.picks, made);
+        root.lay();
+        pickLost.restart();
+        root.act(words, code => {
+            for (const prefix in made) {
+                if (code === 0)
+                    made[prefix].done = Date.now();
+                else if (root.picks[prefix] === made[prefix])
+                    delete root.picks[prefix];
+            }
+        });
+    }
+
+    // The key of the default among `devices` and of the one chosen, which differ
+    // while that one is not connected. One picked here goes before what is listed.
+    function standing(devices, prefix) {
+        const keyOf = device => device ? prefix + device.name : "";
+        const inUse = devices.find(device => device.default);
+        const pick = root.picks[prefix];
+        const picked = pick && devices.find(device => keyOf(device) === pick.key);
+        if (picked)
+            return {"inUse": keyOf(picked.connected ? picked : inUse), "choice": pick.key};
+        return {"inUse": keyOf(inUse), "choice": keyOf(devices.find(device => device.chosen) || inUse)};
+    }
+
+    // Drops each pick that `mixer`, from a listing that began at `started`, agrees with.
+    function settlePicks(mixer, started) {
+        for (const [prefix, devices] of [["out:", mixer.outputs], ["in:", mixer.inputs]]) {
+            const pick = root.picks[prefix];
+            if (!pick || pick.hurried || pick.done === 0 || pick.done > started)
+                continue;
+            const device = devices.find(it => prefix + it.name === pick.key);
+            if (!device || (device.chosen && (device.default || !device.connected)))
+                delete root.picks[prefix];
+        }
+    }
+
+    // The keys of the devices `preset` switches.
+    function keysOf(preset) {
+        const keys = [];
+        if (preset.output !== null)
+            keys.push("out:" + preset.output.name);
+        if (preset.input !== null)
+            keys.push("in:" + preset.input.name);
+        return keys;
+    }
+
+    // Whether every device `preset` names is the one chosen. Worked out here and not
+    // read from its `active`, which trails a pick and comes from another listing than the rows.
+    function isActive(preset) {
+        const keys = root.keysOf(preset);
+        return keys.length > 0 && keys.every(key => key === root.outputChoice || key === root.inputChoice);
     }
 
     // The slot of a device's balance. The slot of a row's volume is its key.
@@ -254,7 +324,7 @@ PlasmoidItem {
     // A ListModel role holds one type, so a missing level is -1 and a missing
     // output is empty, and the channels are two strings: a list in a role is a
     // model of its own, rebuilt with its sliders at every change.
-    function deviceRow(device, prefix) {
+    function deviceRow(device, prefix, standing) {
         const key = prefix + device.name;
         // A command from before balances were listed can set none, so its channels are left out.
         const channels = (device.channels || []).filter(channel => channel.balance !== undefined);
@@ -263,9 +333,9 @@ PlasmoidItem {
             "title": device.label,
             "volume": device.volume === null ? -1 : root.level(key, device.volume),
             "muted": device.muted,
-            "isDefault": device.default,
+            "isDefault": key === standing.inUse,
             "connected": device.connected,
-            "state": device.connected ? "" : (device.chosen ? "waiting" : "away"),
+            "state": device.connected ? "" : (key === standing.choice ? "waiting" : "away"),
             "choice": device.connected ? device.label : i18n("%1 (not connected)", device.label),
             "where": "",
             "channelNames": JSON.stringify(channels.map(channel => channel.name)),
@@ -468,8 +538,23 @@ PlasmoidItem {
                 delete root.settled[slot];
             }
         }
-        root.sync(outputs, mixer.outputs.map(device => root.deviceRow(device, "out:")));
-        root.sync(inputs, mixer.inputs.map(device => root.deviceRow(device, "in:")));
+        root.settlePicks(mixer, started);
+        root.mixer = mixer;
+        root.lay();
+        root.keepBalance(mixer);
+    }
+
+    // Puts the last listing on the rows, with what was set and picked here over it.
+    function lay() {
+        const mixer = root.mixer;
+        if (mixer === null)
+            return;
+        const output = root.standing(mixer.outputs, "out:");
+        const input = root.standing(mixer.inputs, "in:");
+        root.sync(outputs, mixer.outputs.map(device => root.deviceRow(device, "out:", output)));
+        root.sync(inputs, mixer.inputs.map(device => root.deviceRow(device, "in:", input)));
+        root.outputChoice = output.choice;
+        root.inputChoice = input.choice;
         const playing = mixer.apps.map(app => root.appRow(app, false, mixer.outputs));
         // A command from before recorders were listed prints none.
         const recording = (mixer.recorders || []).map(app => root.appRow(app, true, mixer.inputs));
@@ -478,12 +563,11 @@ PlasmoidItem {
         root.sync(silent, playing.filter(root.isSilent));
         root.sync(silentRecorders, recording.filter(root.isSilent));
 
-        const output = mixer.outputs.find(device => device.default);
-        root.outKey = output ? "out:" + output.name : "";
-        root.outLabel = output ? output.label : "";
-        root.outVolume = output ? root.level(root.outKey, output.volume) : -1;
-        root.outMuted = output ? output.muted : false;
-        root.keepBalance(mixer);
+        const inUse = mixer.outputs.find(device => "out:" + device.name === output.inUse);
+        root.outKey = output.inUse;
+        root.outLabel = inUse ? inUse.label : "";
+        root.outVolume = inUse ? root.level(root.outKey, inUse.volume) : -1;
+        root.outMuted = inUse ? inUse.muted : false;
     }
 
     Plasmoid.icon: root.icon(root.outVolume, root.outMuted) + (root.inPanel ? "-symbolic" : "")
@@ -572,6 +656,18 @@ PlasmoidItem {
 
         interval: 60
         onTriggered: root.refresh()
+    }
+
+    // Shows the default as listed again when a pick never came true.
+    Timer {
+        id: pickLost
+
+        interval: 10000
+        onTriggered: {
+            root.picks = {};
+            root.lay();
+            root.refresh();
+        }
     }
 
     // With no sound server to wait on, looks again after a while.
@@ -722,7 +818,7 @@ PlasmoidItem {
             expanded: device.channelsShown
             onExpandToggled: device.channelsShown = !device.channelsShown
             onMoved: percent => root.setVolume(device.key, percent)
-            onPicked: root.act(["default", device.key])
+            onPicked: root.choose([device.key], ["default", device.key])
             onMuteToggled: root.act([device.muted ? "unmute" : "mute", device.key])
         }
 
@@ -994,11 +1090,11 @@ PlasmoidItem {
                             spacing: Kirigami.Units.smallSpacing
 
                             PlasmaComponents3.RadioButton {
-                                checked: preset.modelData.active
+                                checked: root.isActive(preset.modelData)
                                 // A click checks the button by itself, so the binding is put back.
                                 onClicked: {
-                                    root.act(["preset", "apply", "--", preset.modelData.name]);
-                                    checked = Qt.binding(() => preset.modelData.active);
+                                    root.choose(root.keysOf(preset.modelData), ["preset", "apply", "--", preset.modelData.name]);
+                                    checked = Qt.binding(() => root.isActive(preset.modelData));
                                 }
                             }
 

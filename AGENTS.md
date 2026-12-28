@@ -21,6 +21,9 @@
 - Form's Save and Remove keep `formOriginal` when clicked: by time command ends form may show another preset.
 - Rows live in `ListModel`s changed in place (`sync`), never replaced: replacing rebuilds delegates and drops slider under pointer. Role holds one type, so missing volume is `-1` and missing output empty. Channels are two string roles (`channelNames`, `channelShares`): list in role is model of its own, rebuilt with its sliders at every change.
 - `pending` holds level just set, by slot (row, or its balance), until listing that began after its command ended (`settled`): `list` prints old level meanwhile (silent store takes over a second), and listing already running when command ends still does, which put slider back and lost next wheel step.
+- Picked device or preset shows as default at once (`choose`, `picks`), over what `list` says, until listing begun after command ended agrees: WirePlumber can take seconds to switch, and row waiting for it reads as dead click. Failed command drops pick, and `pickLost` drops one that never came true.
+- Pick made over one still waiting is dropped only by `pickLost`: earlier switches land meanwhile, and one that happens to agree would make default jump back and forth.
+- Preset is marked by `isActive`, from same rows and picks as devices, never by `active` of `preset --json`: that comes from another listing, so mark would jump back after pick.
 - `keepBalance` runs `rebalance` when `list` says `levelled`, once per level device is found levelled at (`rebalanced`): device that cannot hold balance stays levelled and would be set without end.
 - Device rows are `DeviceRow`, which names its `waiting` or `away` `status`: `state` is `Item`'s own property.
 - App that plays and records has two rows, `app:<id>` and `rec:<id>`: same id, so key without prefix would move both sliders at once.
