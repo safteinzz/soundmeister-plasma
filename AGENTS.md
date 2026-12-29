@@ -50,16 +50,13 @@
 - No tests yet.
 
 ## Releasing
-In no store: people pull `main` and upgrade from it, so pushed `main` is release, and tag says which commit it is.
-1. Commit work on its own, until `git status --short` is empty.
-2. Bump `Version` in `package/metadata.json`: Plasma shows that one.
-3. Install package into scratch `XDG_DATA_HOME` with `kpackagetool6 -t Plasma/Applet -i package`: broken `metadata.json` fails there, not at user's.
-4. Write notes to file git ignores: `soundmeister-plasma X.Y.Z`, then `Removed`, `Added`, `Fixed`, those that have something, few words each, only what user of widget sees.
-5. `git add package/metadata.json`, `git commit -m "chore: release X.Y.Z"`, `git push origin main`.
-6. `git tag -a vX.Y.Z -F <notes>`, `git push origin tag vX.Y.Z`: after push of `main`, so tag never names commit nobody has.
+- On KDE Store: `https://store.kde.org/p/2385725`, category `Plasma 6 Multimedia`, on owner's account. Its `Version`, and version of its file, move with `Version` in `package/metadata.json`.
+- Store file is `package/` zipped from tag: `git archive --format=zip -o soundmeister-X.Y.Z.plasmoid vX.Y.Z:package`.
+- People who cloned pull `main` and upgrade from it, so pushed `main` reaches them before any tag.
+- Store brings widget without `soundmeister` command: its description says so near top, and `missing` shows how to install it.
 
 ## Overview
-Plasma 6 widget: volume mixer in panel, in front of `soundmeister` command. Public on GitHub, in no store.
+Plasma 6 widget: volume mixer in panel, in front of `soundmeister` command. Public on GitHub and on KDE Store.
 
 ## Self-repair
 If anything here contradicts code, code wins; fix AGENTS.md in same session you notice drift.
